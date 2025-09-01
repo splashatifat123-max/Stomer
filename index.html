@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bus Saint‑Omer ↔ Longuenesse — Carte</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    html, body { height: 100%; margin: 0; }
+    #map { height: 100%; width: 100%; }
+    .topbar {
+      position: absolute; z-index: 1000; top: 10px; left: 10px;
+      background: white; padding: 10px 12px; border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0,0,0,.15); font-family: system-ui, sans-serif;
+      max-width: 360px;
+    }
+    .topbar h1 { font-size: 16px; margin: 0 0 6px; }
+    .topbar .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+    .pill {
+      display:inline-block; padding:4px 8px; border-radius:999px; background:#eee; margin:2px;
+      font-size:12px; cursor:pointer;
+    }
+    .pill.active { background:#d0ebff; }
+    .legend { font-size: 12px; line-height: 1.3; margin-top: 6px;}
+    .legend div { margin-bottom: 4px; }
+    .legend .swatch { display:inline-block; width:12px; height:12px; vertical-align:middle; margin-right:6px; border-radius:2px; }
+    .muted { color: #666; font-size: 12px; }
+    .footer-note {
+      position: absolute; z-index: 1000; right: 10px; bottom: 10px;
+      background: rgba(255,255,255,.92); padding: 6px 10px; border-radius: 8px;
+      font: 12px/1.3 system-ui, sans-serif;
+    }
+    .btn {
+      padding: 6px 8px; border: 1px solid #ccc; border-radius: 6px; background: #fff; cursor: pointer;
+    }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .search-input {
+      flex: 1; padding:6px 8px; border:1px solid #ccc; border-radius:6px; font-size:14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>Bus Saint‑Omer ↔ Longuenesse</h1>
+    <div class="row">
+      <input id="search" class="search-input" placeholder="Rechercher un arrêt ou une ligne (nom / ref)">
+      <button id="btnClear" class="btn" title="Effacer le filtre">Effacer</button>
+    </div>
+    <div id="routePills"></div>
+    <div class="legend">
+      <div><span class="swatch" style="background:#1f77b4"></span> Lignes de bus (OSM)</div>
+      <div><span class="swatch" style="background:#2ca02c"></span> Arrêts de bus</div>
+    </div>
+    <div class="muted">Données : OpenStreetMap via Overpass API. Peut prendre quelques secondes à charger.</div>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="footer-note">
+    Astuce : cliquez une ligne ou un arrêt pour voir son nom / identifiant.
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin="">
+  </script>
+  <!-- Convertisseur Overpass JSON -> GeoJSON -->
+  <script src="https://unpkg.com/osmtogeojson@3.0.0/osmtogeojson.js"></script>
+
+  <script>
+    // Centre approximatif entre Saint‑Omer et Longuenesse
+    const center = [50.738, 2.248];
+    const map = L.map('map').setView(center, 13);
+
+    // Fond de carte OSM
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 20,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    // Calques
+    const busRoutesLayer = L.geoJSON(null, {
+      style: function (feature) {
+        return { color: '#1f77b4', weight: 3 };
+      },
+      onEachFeature: function (feature, layer) {
+        const p = feature.properties || {};
+        const name = p.name || '(ligne sans nom)';
+        const ref = p.ref ? ` (${p.ref})` : '';
+        layer.bindPopup(`<b>Ligne</b> ${name}${ref}${p.operator ? '<br>Opérateur : '+p.operator : ''}`);
+      }
+    }).addTo(map);
+
+    const busStopsLayer = L.geoJSON(null, {
+      pointToLayer: function (feature, latlng) {
+        return L.circleMarker(latlng, { radius: 6, fillColor: '#2ca02c', color: '#2ca02c', fillOpacity: 0.9, weight: 1 });
+      },
+      onEachFeature: function (feature, layer) {
+        const p = feature.properties || {};
+        const name = p.name || '(arrêt sans nom)';
+        const ref = p.ref ? ` (${p.ref})` : '';
+        layer.bindPopup(`<b>Arrêt</b> ${name}${ref}`);
+      }
+    }).addTo(map);
+
+    // Récupérer bbox courante du plan au chargement
+    function bboxToOverpass(b) {
+      return `${b.getSouth()},${b.getWest()},${b.getNorth()},${b.getEast()}`;
+    }
+
+    async function fetchOverpass(ql) {
+      const endpoint = 'https://overpass-api.de/api/interpreter';
+      const body = new URLSearchParams({ data: ql });
+      const res = await fetch(endpoint, { method: 'POST', body });
+      if (!res.ok) throw new Error('Erreur Overpass ' + res.status);
+      return res.json();
+    }
+
+    function buildQuery(bounds) {
+      // On cible les routes de bus et les arrêts dans la bbox
+      // On récupère : relations route=bus (lignes) + ways/nodes membres + arrêts (bus_stop, platform, public_transport=stop_position)
+      return `
+        [out:json][timeout:60];
+        (
+          relation["type"="route"]["route"="bus"](${bounds});
+          node["highway"="bus_stop"](${bounds});
+          node["public_transport"="platform"]["bus"="yes"](${bounds});
+          node["public_transport"="stop_position"]["bus"="yes"](${bounds});
+          way(r);
+          node(w);
+        );
+        out body;
+        >;
+        out skel qt;
+      `;
+    }
+
+    function indexRoutes(features) {
+      // Indexer par ref (numéro de ligne) pour créer des filtres rapides
+      const mapRefToFeatures = new Map();
+      for (const f of features) {
+        const ref = (f.properties && f.properties.ref) ? String(f.properties.ref) : null;
+        if (!ref) continue;
+        if (!mapRefToFeatures.has(ref)) mapRefToFeatures.set(ref, []);
+        mapRefToFeatures.get(ref).push(f);
+      }
+      return mapRefToFeatures;
+    }
+
+    function updateRoutePills(refIndex) {
+      const container = document.getElementById('routePills');
+      container.innerHTML = '';
+      const refs = Array.from(refIndex.keys()).sort((a,b)=> a.localeCompare(b, 'fr', {numeric:true})).slice(0, 30);
+      if (refs.length === 0) {
+        container.innerHTML = '<span class="muted">Aucune référence de ligne trouvée dans la zone.</span>';
+        return;
+      }
+      refs.forEach(ref => {
+        const el = document.createElement('span');
+        el.textContent = `Ligne ${ref}`;
+        el.className = 'pill';
+        el.addEventListener('click', () => {
+          // Filtrer sur cette ref
+          const isActive = el.classList.toggle('active');
+          // Désactiver les autres
+          container.querySelectorAll('.pill').forEach(p => { if (p !== el) p.classList.remove('active'); });
+          applyFilter(isActive ? ref : null);
+        });
+        container.appendChild(el);
+      });
+    }
+
+    function applyFilter(refOrText) {
+      const filterText = refOrText ? String(refOrText).toLowerCase() : '';
+      // Filtrer routes
+      busRoutesLayer.eachLayer(layer => {
+        const p = layer.feature && layer.feature.properties || {};
+        const hay = `${p.ref || ''} ${p.name || ''} ${p.operator || ''}`.toLowerCase();
+        const visible = filterText ? hay.includes(filterText) : true;
+        layer.setStyle({ opacity: visible ? 1 : 0, weight: visible ? 3 : 0 });
+        if (visible) layer.bringToFront();
+      });
+      // Filtrer arrêts
+      busStopsLayer.eachLayer(layer => {
+        const p = layer.feature && layer.feature.properties || {};
+        const hay = `${p.ref || ''} ${p.name || ''}`.toLowerCase();
+        const visible = filterText ? hay.includes(filterText) : true;
+        layer.setStyle({ opacity: visible ? 1 : 0, fillOpacity: visible ? 0.9 : 0 });
+      });
+    }
+
+    async function loadData() {
+      const bounds = map.getBounds();
+      const ql = buildQuery(bboxToOverpass(bounds));
+      try {
+        const json = await fetchOverpass(ql);
+        const gj = osmtogeojson(json);
+        // Séparer arrêts (points) et lignes (LineString/MultiLineString issus de relations)
+        const routes = { type: 'FeatureCollection', features: [] };
+        const stops  = { type: 'FeatureCollection', features: [] };
+        for (const f of gj.features) {
+          if (!f.geometry) continue;
+          if (f.geometry.type.includes('Line')) {
+            if (f.properties && f.properties.route === 'bus') routes.features.push(f);
+          } else if (f.geometry.type === 'Point') {
+            const tags = f.properties || {};
+            const isStop = (tags.highway === 'bus_stop') ||
+                           (tags.public_transport === 'platform' && tags.bus === 'yes') ||
+                           (tags.public_transport === 'stop_position' && tags.bus === 'yes');
+            if (isStop) stops.features.push(f);
+          }
+        }
+        busRoutesLayer.clearLayers().addData(routes);
+        busStopsLayer.clearLayers().addData(stops);
+        // Créer les filtres par ref
+        const refIndex = indexRoutes(routes.features);
+        updateRoutePills(refIndex);
+      } catch (e) {
+        console.error(e);
+        alert('Impossible de charger les données bus depuis Overpass. Réessayez en zoomant un peu ou plus tard.');
+      }
+    }
+
+    // UI recherche
+    const searchInput = document.getElementById('search');
+    const btnClear = document.getElementById('btnClear');
+    searchInput.addEventListener('input', (e) => {
+      applyFilter(e.target.value.trim());
+    });
+    btnClear.addEventListener('click', () => {
+      searchInput.value = '';
+      applyFilter(null);
+      // désactiver toutes les pills
+      document.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+    });
+
+    // Charger au démarrage
+    loadData();
+
+    // Recharger si l'utilisateur zoome/déplace beaucoup (éviter trop d'appels)
+    let reloadTimer = null;
+    map.on('moveend', () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(loadData, 500);
+    });
+  </script>
+</body>
+</html>
